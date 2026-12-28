@@ -13,7 +13,7 @@ import yfinance as yf
 
 warnings.filterwarnings("ignore")
 logger = logging.getLogger(__name__)
-_ENGINE_REV = 2
+_ENGINE_REV = 3
 
 
 def is_async_market_pair(leg_y: str, leg_x: str) -> bool:
@@ -266,7 +266,7 @@ MARKET_CONFIGS = {
 FILTER_PROFILES = {
     "Strict": {
         "pvalue_threshold": 0.05,
-        "fdr_q_threshold": 0.05,
+        "fdr_q_threshold": None,
         "min_half_life": 2.0,
         "max_half_life": 25.0,
         "max_hurst": 0.48,
@@ -275,8 +275,8 @@ FILTER_PROFILES = {
         "low_liq_ratio_thresh": 0.50,
     },
     "Relaxed": {
-        "pvalue_threshold": 0.08,
-        "fdr_q_threshold": 0.15,
+        "pvalue_threshold": 0.10,
+        "fdr_q_threshold": None,
         "min_half_life": 1.5,
         "max_half_life": 35.0,
         "max_hurst": 0.50,
@@ -285,8 +285,8 @@ FILTER_PROFILES = {
         "low_liq_ratio_thresh": 0.35,
     },
     "Exploratory": {
-        "pvalue_threshold": 0.10,
-        "fdr_q_threshold": 0.25,
+        "pvalue_threshold": 0.20,
+        "fdr_q_threshold": None,
         "min_half_life": 1.5,
         "max_half_life": 45.0,
         "max_hurst": 0.52,
@@ -688,7 +688,7 @@ def scan_cointegrated_pairs(
 
     adj_pvals = [c["coint_pvalue"] for c in candidates]
     _, q_vals, _, _ = multipletests(adj_pvals, method="fdr_bh")
-    eff_q_thresh = pvalue_threshold if fdr_q_threshold is None else float(fdr_q_threshold)
+    eff_q_thresh = 1.0 if fdr_q_threshold is None else float(fdr_q_threshold)
 
     valid_pairs = []
     for cand, q_val in zip(candidates, q_vals):

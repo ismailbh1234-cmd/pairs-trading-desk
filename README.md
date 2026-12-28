@@ -42,8 +42,8 @@ flowchart LR
 1. **Formation / Out-of-Sample (OOS) Ayrımı ve Sıralama Disiplini:**
    Çift seçimi **ve sıralaması** yalnızca ilk `formation_ratio` (varsayılan %50) penceresindeki istatistiklerle (`Hurst`, `BH-FDR q`, `Coint p`) yapılır. İzleme listesi ve CLI varsayılan çift seçimi OOS Sharpe'a göre değil Formation sıralamasına göre dizilir; böylece ilk gösterilen çiftte *sunum/seçim yanlılığı (selection bias)* oluşmaz. Tüm performans metrikleri (Getiri, Sharpe, Calmar, MaxDD, CVaR95, İşlem Sayısı) yalnızca görülmemiş OOS döneminde hesaplanır.
 
-2. **Çift Yönlü Engle-Granger (Šidák) + Aktif Çoklu Test Filtresi (BH-FDR):**
-   Eşbütünleşme testi simetrik olmadığı için her çift `(Y, X)` ve `(X, Y)` olarak iki yönde test edilir; düşük p-değeri iki yönlü **Šidák düzeltmesi** ($p_{\text{adj}} = 1 - (1 - p_{\min})^2$) ile düzeltilir. Aynı evrendeki onlarca testten doğan Tip-I hata (*p-hacking*) riskini önlemek için **Benjamini-Hochberg FDR (`q`-değeri)** hesaplanır ve doğrudan **eleme filtresinde aktif koşul olarak** uygulanır (`Strict: q <= 0.05`, `Relaxed: q <= 0.15`, `Exploratory: q <= 0.25`). Tek çiftin incelendiği `CUSTOM` modda çoklu tarama yapılmadığı için `FDR q` alanı boş (`—`) bırakılır.
+2. **Çift Yönlü Engle-Granger (Šidák) + BH-FDR Çoklu Test Tanısı:**
+   Eşbütünleşme testi simetrik olmadığı için her çift `(Y, X)` ve `(X, Y)` olarak iki yönde test edilir; seçilen düşük p-değeri iki yönlü **Šidák düzeltmesi** ($p_{\text{adj}} = 1 - (1 - p_{\min})^2$) ile düzeltilerek doğrudan eleme filtresinde kullanılır (`Strict: p_adj < 0.05`, `Relaxed: p_adj < 0.10`, `Exploratory: p_adj < 0.20`). Sonlu örneklemde ($N \approx 250\text{--}380$ gün) 36–45 çift üzerinden hesaplanan **Benjamini-Hochberg FDR (`q`-değeri)** varsayılan olarak **bilgi ve Formation sıralaması amaçlı** raporlanır; istenirse kenar çubuğundaki *Katı BH-FDR q Filtresi* seçeneğiyle doğrudan kesme eşiği olarak da aktif edilebilir. Tek çiftin incelendiği `CUSTOM` modda çoklu tarama yapılmadığı için `FDR q` alanı boş (`—`) bırakılır.
 
 3. **İşlem Serisi Üzerinde Durağanlık, Geri Dönüş Hızı ve Bellek:**
    - **ADF** ($H_0$: birim kök var) + **KPSS (`regression="c"`)** ($H_0$: sabit ortalama etrafında durağanlık var; doğrusal trendli sahte spreadleri reddeder)
@@ -122,8 +122,8 @@ Projeyi GitHub'a yükledikten sonra [share.streamlit.io](https://share.streamlit
 2. **Neden ADF ve KPSS testlerini birlikte kullandınız?**
    *ADF'nin sıfır hipotezi birim kök varlığı (durağan dışılık), KPSS'nin (`regression="c"`) sıfır hipotezi ise sabit ortalama etrafında durağanlıktır. İkisini birlikte geçmek hem yanlış pozitif oranını azaltır hem de doğrusal trend içeren sahte spreadleri eler.*
 
-3. **Onlarca çifti aynı anda test ediyorsunuz, p-hacking sorununu nasıl çözdünüz?**
-   *Önce her çiftin iki yönlü Engle-Granger testinden seçilen minimum p-değerine Šidák düzeltmesi ($1 - (1 - p)^2$) uyguluyoruz; ardından tüm aday çiftlere Benjamini-Hochberg FDR düzeltmesi uygulayıp `coint_qvalue` eşiklerini doğrudan eleme filtresinde zorunlu koşul olarak kullanıyoruz. Ayrıca çiftlerin sıralaması OOS Sharpe'a göre değil yalnızca Formation metriklerine göre yapılıyor.*
+3. **Onlarca çifti aynı anda test ediyorsunuz, p-hacking sorununu nasıl ele aldınız?**
+   *Her çiftin iki yönlü Engle-Granger testinden seçilen minimum p-değerine Šidák düzeltmesi ($1 - (1 - p)^2$) uyguluyor, buna ek olarak işlem yapılan spread üzerinde ADF ($p < 0.05$), KPSS(c), Half-Life ve Hurst eşiklerini birlikte şart koşuyoruz. Çift sıralamasını OOS Sharpe yerine yalnızca Formation metrikleriyle yapıyoruz. Evren genelindeki Benjamini-Hochberg `FDR q`-değeri sonlu örneklem gücünü aşırı daraltmamak için varsayılan olarak bilgi/sıralama amaçlı raporlanır; araştırmacı isterse kenar çubuğundan katı `BH-FDR q` kesme filtresini tek tıkla devreye alabilir.*
 
 4. **Forex piyasasında hacim verisi sıfırken mikro-şok filtreniz nasıl çalışıyor?**
    *Hacim verisinin yetersiz olduğu varlıklarda otomatik olarak OHLC tabanlı Parkinson gün içi aralık volatilitesine geçiyoruz; böylece hem merkez bankası/haber sıçramaları hem düz tatil barları yakalanıyor.*

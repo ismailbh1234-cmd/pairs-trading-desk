@@ -11,7 +11,7 @@ import global_pairs_trading as _gpt_mod
 
 # Streamlit Community Cloud hot-reloads app.py on git push without reloading imported helper
 # modules already cached in sys.modules; reload automatically when an older module revision is in RAM.
-if getattr(_gpt_mod, "_ENGINE_REV", 0) < 2 or not hasattr(_gpt_mod, "sort_backtest_table_by_formation"):
+if getattr(_gpt_mod, "_ENGINE_REV", 0) < 3 or not hasattr(_gpt_mod, "sort_backtest_table_by_formation"):
     _gpt_mod = importlib.reload(_gpt_mod)
     _charts_mod = importlib.reload(_charts_mod)
 
@@ -133,6 +133,8 @@ TEXTS = {
         "missing_fx_warn": "Bazı döviz kurları indirilemediği için USD'ye çevrilemeyen semboller hariç tutuldu:",
         "failed_events_warn": "Bilanço takvimi alınamayan semboller (bilanço mikro-şok penceresi bu sembollerde devre dışı):",
         "wl_rank_note": "Sıralama: Formation (Hurst & FDR q)",
+        "use_fdr_gate": "Katı BH-FDR q Filtresi",
+        "max_fdr_q": "Maks. BH-FDR q Eşiği",
         "exec_lag": "Ek Yürütme Gecikmesi (Gün)",
         "async_sub": "Asenkron Borsa Kapanışı Sağlamlık Kontrolü",
         "async_cap": "Farklı zaman dilimlerinde kapanan bacaklar için Standart Günlük (T+1), +1 Gün Gecikmeli (T+2) ve Haftalık (W-FRI) yürütme karşılaştırması.",
@@ -145,8 +147,8 @@ TEXTS = {
         "diag_sub": "Teknik Tanı Grafiği",
         "stat_z": "Kalman Z",
         "stat_beta": "Kalman Beta",
-        "stat_cp": "Eşbütünleşme p",
-        "stat_cq": "FDR q-değeri",
+        "stat_cp": "Eşbütünleşme p (Šidák)",
+        "stat_cq": "FDR q (Bilgi)",
         "stat_hl": "Yarı Ömür (Gün)",
         "stat_hurst": "Hurst Üssü",
         "stat_trades": "OOS İşlem",
@@ -269,6 +271,8 @@ TEXTS = {
         "missing_fx_warn": "Some FX rates could not be fetched; non-convertible symbols were excluded:",
         "failed_events_warn": "Earnings calendar unavailable for symbols (earnings micro-shock window inactive for these):",
         "wl_rank_note": "Ranked by Formation (Hurst & FDR q)",
+        "use_fdr_gate": "Enforce BH-FDR q Cutoff",
+        "max_fdr_q": "Max BH-FDR q Threshold",
         "exec_lag": "Extra Execution Lag (Days)",
         "async_sub": "Asynchronous Market Close Robustness Check",
         "async_cap": "Standard Daily (T+1), +1-Day Lagged (T+2), and Weekly (W-FRI) execution comparison across different market closing hours.",
@@ -281,8 +285,8 @@ TEXTS = {
         "diag_sub": "Technical Diagnostic Chart",
         "stat_z": "Kalman Z",
         "stat_beta": "Kalman Beta",
-        "stat_cp": "Coint p-value",
-        "stat_cq": "FDR q-value",
+        "stat_cp": "Coint p (Šidák)",
+        "stat_cq": "FDR q (Info)",
         "stat_hl": "Half-Life (Days)",
         "stat_hurst": "Hurst Exp.",
         "stat_trades": "OOS Trades",
@@ -866,6 +870,7 @@ def cached_screened_pairs(
     start_str: str,
     end_str: str,
     formation_ratio: float,
+    fdr_q_override: float | None = None,
     _rev: int = _ENGINE_REV,
 ):
     prices_df, volumes_df, highs_df, lows_df, macro_ser, event_map = cached_market_data(
@@ -882,6 +887,7 @@ def cached_screened_pairs(
     formation_prices = prices_df.iloc[:split_idx]
     oos_start = prices_df.index[split_idx]
 
+    eff_fdr_q = fdr_q_override if fdr_q_override is not None else f_cfg.get("fdr_q_threshold")
     pairs = scan_cointegrated_pairs(
         formation_prices,
         market_label=market_name,
@@ -891,7 +897,7 @@ def cached_screened_pairs(
         max_half_life=f_cfg["max_half_life"],
         max_hurst=f_cfg["max_hurst"],
         min_kpss_pvalue=f_cfg["min_kpss_pvalue"],
-        fdr_q_threshold=f_cfg["fdr_q_threshold"],
+        fdr_q_threshold=eff_fdr_q,
     )
     return pairs, oos_start, missing_fx, failed_events
 
@@ -1351,6 +1357,12 @@ with st.sidebar:
         max_hv_prob = st.slider(t["max_hv"], min_value=0.2, max_value=0.8, value=0.45, step=0.05, key="sb_max_hv")
         cvar_limit = st.slider(t["cvar_limit"], min_value=0.01, max_value=0.06, value=0.025, step=0.005, key="sb_cvar")
         execution_lag = st.selectbox(t["exec_lag"], options=[0, 1], index=0, key="sb_exec_lag")
+        use_fdr_gate = st.checkbox(t["use_fdr_gate"], value=False, key="sb_use_fdr_gate")
+        fdr_q_override = (
+            float(st.slider(t["max_fdr_q"], min_value=0.05, max_value=0.50, value=0.25, step=0.05, key="sb_max_fdr_q"))
+            if use_fdr_gate
+            else None
+        )
 
     with st.expander(t["sidebar_ml"], expanded=False):
         use_ml_gate = st.checkbox(t["use_ml"], value=True, key="sb_use_ml")
@@ -1406,6 +1418,7 @@ else:
             str(start_date),
             str(end_date),
             float(formation_ratio),
+            fdr_q_override=fdr_q_override,
             _rev=_ENGINE_REV,
         )
     if missing_fx_currs:
