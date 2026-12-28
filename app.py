@@ -1,9 +1,19 @@
 from datetime import date, timedelta
 import html
+import importlib
 
 import numpy as np
 import pandas as pd
 import streamlit as st
+
+import charts as _charts_mod
+import global_pairs_trading as _gpt_mod
+
+# Streamlit Community Cloud hot-reloads app.py on git push without reloading imported helper
+# modules already cached in sys.modules; reload automatically when an older module revision is in RAM.
+if getattr(_gpt_mod, "_ENGINE_REV", 0) < 2 or not hasattr(_gpt_mod, "sort_backtest_table_by_formation"):
+    _gpt_mod = importlib.reload(_gpt_mod)
+    _charts_mod = importlib.reload(_charts_mod)
 
 from charts import (
     make_ablation_fig,
@@ -14,6 +24,7 @@ from charts import (
     make_xai_fig,
 )
 from global_pairs_trading import (
+    _ENGINE_REV,
     FILTER_PROFILES,
     MARKET_CONFIGS,
     build_ml_explanation,
@@ -836,7 +847,7 @@ def build_latest_signal_label(
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def cached_market_data(market_name: str, start_str: str, end_str: str):
+def cached_market_data(market_name: str, start_str: str, end_str: str, _rev: int = _ENGINE_REV):
     cfg = MARKET_CONFIGS[market_name]
     return fetch_market_data(
         cfg["tickers"],
@@ -855,9 +866,10 @@ def cached_screened_pairs(
     start_str: str,
     end_str: str,
     formation_ratio: float,
+    _rev: int = _ENGINE_REV,
 ):
     prices_df, volumes_df, highs_df, lows_df, macro_ser, event_map = cached_market_data(
-        market_name, start_str, end_str
+        market_name, start_str, end_str, _rev=_rev
     )
     f_cfg = FILTER_PROFILES[profile_name]
 
@@ -892,9 +904,10 @@ def cached_single_pair_model(
     end_str: str,
     y_sym: str,
     x_sym: str,
+    _rev: int = _ENGINE_REV,
 ):
     prices_df, volumes_df, highs_df, lows_df, macro_ser, event_map = cached_market_data(
-        market_name, start_str, end_str
+        market_name, start_str, end_str, _rev=_rev
     )
     f_cfg = FILTER_PROFILES[profile_name]
     m_cfg = MARKET_CONFIGS[market_name]
@@ -943,6 +956,7 @@ def cached_custom_pair_bundle(
     start_str: str,
     end_str: str,
     formation_ratio: float,
+    _rev: int = _ENGINE_REV,
 ):
     macro_modes = {
         "^VIX": ("positive", "SPY"),
@@ -1374,6 +1388,7 @@ if custom_mode:
             str(start_date),
             str(end_date),
             float(formation_ratio),
+            _rev=_ENGINE_REV,
         )
     if missing_fx_currs:
         st.warning(f"{t['missing_fx_warn']} {', '.join(missing_fx_currs)}")
@@ -1391,6 +1406,7 @@ else:
             str(start_date),
             str(end_date),
             float(formation_ratio),
+            _rev=_ENGINE_REV,
         )
     if missing_fx_currs:
         st.warning(f"{t['missing_fx_warn']} {', '.join(missing_fx_currs)}")
@@ -1419,6 +1435,7 @@ else:
             str(end_date),
             y_sym,
             x_sym,
+            _rev=_ENGINE_REV,
         )
         if single_model["uses_ohlc_proxy"]:
             uses_ohlc_proxy = True

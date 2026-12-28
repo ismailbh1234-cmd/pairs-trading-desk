@@ -13,6 +13,7 @@ import yfinance as yf
 
 warnings.filterwarnings("ignore")
 logger = logging.getLogger(__name__)
+_ENGINE_REV = 2
 
 
 def is_async_market_pair(leg_y: str, leg_x: str) -> bool:
