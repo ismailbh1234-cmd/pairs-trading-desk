@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import logging
 import warnings
 import matplotlib.pyplot as plt
 import numpy as np
@@ -11,6 +12,14 @@ from statsmodels.tsa.stattools import adfuller, coint, kpss
 import yfinance as yf
 
 warnings.filterwarnings("ignore")
+logger = logging.getLogger(__name__)
+
+
+def is_async_market_pair(leg_y: str, leg_x: str) -> bool:
+    """Return True when two legs trade across different market timezones or asset classes."""
+    c_y, c_x = infer_ticker_currency(leg_y), infer_ticker_currency(leg_x)
+    a_y, a_x = classify_ticker_asset(leg_y), classify_ticker_asset(leg_x)
+    return (c_y != c_x) or (a_y != a_x)
 
 def infer_ticker_currency(symbol: str) -> str:
     s = symbol.upper()
@@ -256,6 +265,7 @@ MARKET_CONFIGS = {
 FILTER_PROFILES = {
     "Strict": {
         "pvalue_threshold": 0.05,
+        "fdr_q_threshold": 0.05,
         "min_half_life": 2.0,
         "max_half_life": 25.0,
         "max_hurst": 0.48,
@@ -265,6 +275,7 @@ FILTER_PROFILES = {
     },
     "Relaxed": {
         "pvalue_threshold": 0.08,
+        "fdr_q_threshold": 0.15,
         "min_half_life": 1.5,
         "max_half_life": 35.0,
         "max_hurst": 0.50,
@@ -274,6 +285,7 @@ FILTER_PROFILES = {
     },
     "Exploratory": {
         "pvalue_threshold": 0.10,
+        "fdr_q_threshold": 0.25,
         "min_half_life": 1.5,
         "max_half_life": 45.0,
         "max_hurst": 0.52,
@@ -365,8 +377,13 @@ def normalize_ohlc_to_usd(
         empty_df = pd.DataFrame(index=norm_prices.index[:0])
         return empty_df, empty_df.copy(), empty_df.copy(), converted_map
 
-    valid_mask = norm_prices.notna().all(axis=1)
-    norm_prices = norm_prices.loc[valid_mask]
+    # Drop only leading/missing FX dates on converted symbols without truncating
+    # the entire universe to the newest IPO symbol.
+    fx_valid_mask = pd.Series(True, index=norm_prices.index)
+    for sym, curr in converted_map.items():
+        rate = fx_rates[curr].reindex(norm_prices.index).ffill().replace(0.0, np.nan)
+        fx_valid_mask = fx_valid_mask & rate.notna()
+    norm_prices = norm_prices.loc[fx_valid_mask].dropna(axis=0, how="all")
     norm_highs = norm_highs.reindex(index=norm_prices.index, columns=norm_prices.columns)
     norm_lows = norm_lows.reindex(index=norm_prices.index, columns=norm_prices.columns)
     return norm_prices, norm_highs, norm_lows, converted_map
@@ -406,10 +423,12 @@ def fetch_market_data(
     highs = _extract_ohlcv_field(raw, "High", tickers)
     lows = _extract_ohlcv_field(raw, "Low", tickers)
 
-    prices = prices.dropna(axis=1, how="all").ffill().dropna(how="any")
+    # Filter non-positive prices (e.g. Apr 2020 negative WTI) before forward-fill / log transforms,
+    # and keep partial symbol histories for pairwise alignment rather than truncating all tickers.
+    prices = prices.where(prices > 0).dropna(axis=1, how="all").ffill().dropna(axis=0, how="all")
     volumes = volumes.reindex(columns=prices.columns, index=prices.index).fillna(0.0)
-    highs = highs.reindex(columns=prices.columns, index=prices.index).fillna(prices)
-    lows = lows.reindex(columns=prices.columns, index=prices.index).fillna(prices)
+    highs = highs.where(highs > 0).reindex(columns=prices.columns, index=prices.index).fillna(prices)
+    lows = lows.where(lows > 0).reindex(columns=prices.columns, index=prices.index).fillna(prices)
 
     missing_fx_currs: list[str] = []
     if fx_normalize_to_usd and not prices.empty:
@@ -458,8 +477,9 @@ def fetch_market_data(
             ts = ts.tz_convert(None)
         return ts.normalize()
 
-    def _fetch_single_symbol_events(sym: str) -> tuple[str, list[pd.Timestamp]]:
+    def _fetch_single_symbol_events(sym: str) -> tuple[str, list[pd.Timestamp], bool]:
         dates_list: list[pd.Timestamp] = []
+        errs: list[str] = []
         tkr = yf.Ticker(sym)
         try:
             ed = tkr.get_earnings_dates(limit=24)
@@ -468,8 +488,8 @@ def fetch_market_data(
                     ts = _normalize_ts(d)
                     if ts is not None:
                         dates_list.append(ts)
-        except Exception:
-            pass
+        except Exception as exc:
+            errs.append(f"earnings_dates: {exc}")
         try:
             cal = tkr.calendar
             if isinstance(cal, dict):
@@ -484,11 +504,15 @@ def fetch_market_data(
                     ts = _normalize_ts(val)
                     if ts is not None:
                         dates_list.append(ts)
-        except Exception:
-            pass
-        return sym, sorted(set(dates_list))
+        except Exception as exc:
+            errs.append(f"calendar: {exc}")
+        had_failure = bool(errs) and not dates_list
+        if had_failure:
+            logger.warning("Earnings event fetch failed for %s (%s)", sym, "; ".join(errs))
+        return sym, sorted(set(dates_list)), had_failure
 
     event_dates_map: dict[str, list[pd.Timestamp]] = {}
+    failed_event_symbols: list[str] = []
     equity_syms = []
     for sym in prices.columns:
         if is_equity_ticker(sym):
@@ -498,8 +522,11 @@ def fetch_market_data(
 
     if equity_syms:
         with ThreadPoolExecutor(max_workers=6) as ex:
-            for sym, dlist in ex.map(_fetch_single_symbol_events, equity_syms):
+            for sym, dlist, had_err in ex.map(_fetch_single_symbol_events, equity_syms):
                 event_dates_map[sym] = dlist
+                if had_err:
+                    failed_event_symbols.append(sym)
+    prices.attrs["failed_event_symbols"] = sorted(failed_event_symbols)
 
     return prices, volumes, highs, lows, macro_series, event_dates_map
 
@@ -568,6 +595,24 @@ def check_kpss_pvalue(spread: pd.Series) -> float:
         return 0.0
 
 
+def _sidak_two_way_pvalue(raw_min_p: float) -> float:
+    p_clamped = float(np.clip(raw_min_p, 0.0, 1.0))
+    return float(min(1.0, 1.0 - (1.0 - p_clamped) ** 2))
+
+
+def _traded_spread_diagnostics(log_y: pd.Series, log_x: pd.Series) -> tuple[float, float, float, float]:
+    kf_form = fit_kalman_hedge(log_y, log_x)
+    burn_in = min(20, max(0, len(kf_form) // 5))
+    traded_spread = kf_form["kalman_spread"].iloc[burn_in:]
+    if len(traded_spread) < 25:
+        traded_spread = kf_form["kalman_spread"]
+    adf_pval = _safe_adfuller_pval(traded_spread)
+    kpss_pval = check_kpss_pvalue(traded_spread)
+    half_life = compute_half_life(traded_spread)
+    hurst = compute_hurst_exponent(traded_spread)
+    return float(adf_pval), float(kpss_pval), float(half_life), float(hurst)
+
+
 def scan_cointegrated_pairs(
     prices: pd.DataFrame,
     market_label: str,
@@ -577,33 +622,47 @@ def scan_cointegrated_pairs(
     max_half_life: float = 25.0,
     max_hurst: float = 0.48,
     min_kpss_pvalue: float = 0.05,
+    fdr_q_threshold: float | None = None,
+    min_obs: int = 40,
 ) -> list[dict]:
-    log_prices = np.log(prices)
-    cols = log_prices.columns.tolist()
+    pos_prices = prices.where(prices > 0)
+    cols = pos_prices.columns.tolist()
     candidates = []
 
     for i in range(len(cols)):
         for j in range(i + 1, len(cols)):
             a, b = cols[i], cols[j]
-            _, p_ab, _ = coint(log_prices[a], log_prices[b])
-            _, p_ba, _ = coint(log_prices[b], log_prices[a])
+            pair_pos = pos_prices[[a, b]].dropna()
+            if len(pair_pos) < min_obs:
+                continue
+            log_pair = np.log(pair_pos).replace([np.inf, -np.inf], np.nan).dropna()
+            if len(log_pair) < min_obs:
+                continue
+            if log_pair[a].std() == 0 or log_pair[b].std() == 0:
+                continue
+
+            _, p_ab, _ = coint(log_pair[a], log_pair[b])
+            _, p_ba, _ = coint(log_pair[b], log_pair[a])
 
             p_ab_val = 1.0 if np.isnan(p_ab) else float(p_ab)
             p_ba_val = 1.0 if np.isnan(p_ba) else float(p_ba)
-            if p_ab_val <= p_ba_val:
-                leg_y, leg_x, p_val = a, b, p_ab_val
+            if p_ab_val < p_ba_val or (p_ab_val == p_ba_val and a <= b):
+                leg_y, leg_x, raw_p = a, b, p_ab_val
             else:
-                leg_y, leg_x, p_val = b, a, p_ba_val
+                leg_y, leg_x, raw_p = b, a, p_ba_val
 
-            x_const = sm.add_constant(log_prices[leg_x])
-            ols = sm.OLS(log_prices[leg_y], x_const).fit()
+            # Two-direction Sidak adjustment for min(p_ab, p_ba)
+            p_val = _sidak_two_way_pvalue(raw_p)
+
+            x_const = sm.add_constant(log_pair[leg_x])
+            ols = sm.OLS(log_pair[leg_y], x_const).fit()
             beta = float(ols.params.iloc[1])
-            spread = log_prices[leg_y] - beta * log_prices[leg_x]
+            ols_spread = log_pair[leg_y] - beta * log_pair[leg_x]
 
-            adf_pval = _safe_adfuller_pval(spread)
-            kpss_pval = check_kpss_pvalue(spread)
-            half_life = compute_half_life(spread)
-            hurst = compute_hurst_exponent(spread)
+            # Measure stationarity, half-life, and Hurst directly on the traded Kalman spread series
+            adf_pval, kpss_pval, half_life, hurst = _traded_spread_diagnostics(
+                log_pair[leg_y], log_pair[leg_x]
+            )
 
             candidates.append({
                 "Profile": profile_name,
@@ -611,25 +670,31 @@ def scan_cointegrated_pairs(
                 "pair_type": describe_pair_type(leg_y, leg_x),
                 "leg_y": leg_y,
                 "leg_x": leg_x,
+                "coint_pvalue_raw": float(raw_p),
                 "coint_pvalue": float(p_val),
-                "adf_pvalue": float(adf_pval),
-                "kpss_pvalue": float(kpss_pval),
-                "half_life": float(half_life),
-                "hurst": float(hurst),
+                "adf_pvalue": adf_pval,
+                "kpss_pvalue": kpss_pval,
+                "half_life": half_life,
+                "hurst": hurst,
                 "ols_beta": beta,
+                "ols_half_life": float(compute_half_life(ols_spread)),
+                "ols_hurst": float(compute_hurst_exponent(ols_spread)),
+                "n_formation_obs": int(len(log_pair)),
             })
 
     if not candidates:
         return []
 
-    raw_pvals = [c["coint_pvalue"] for c in candidates]
-    _, q_vals, _, _ = multipletests(raw_pvals, method="fdr_bh")
+    adj_pvals = [c["coint_pvalue"] for c in candidates]
+    _, q_vals, _, _ = multipletests(adj_pvals, method="fdr_bh")
+    eff_q_thresh = pvalue_threshold if fdr_q_threshold is None else float(fdr_q_threshold)
 
     valid_pairs = []
     for cand, q_val in zip(candidates, q_vals):
         cand["coint_qvalue"] = float(q_val)
         passed = (
             (cand["coint_pvalue"] < pvalue_threshold)
+            and (cand["coint_qvalue"] <= eff_q_thresh)
             and (cand["adf_pvalue"] < 0.05)
             and (cand["kpss_pvalue"] >= min_kpss_pvalue)
             and (min_half_life <= cand["half_life"] <= max_half_life)
@@ -638,15 +703,19 @@ def scan_cointegrated_pairs(
         if passed:
             valid_pairs.append(cand)
 
-    return sorted(valid_pairs, key=lambda x: (x["hurst"], x["coint_pvalue"]))
+    ranked = sorted(valid_pairs, key=lambda x: (x["hurst"], x["coint_qvalue"], x["coint_pvalue"]))
+    for rank_idx, item in enumerate(ranked, start=1):
+        item["formation_rank"] = rank_idx
+    return ranked
 
 
 def fit_kalman_hedge(
     log_y: pd.Series | np.ndarray,
     log_x: pd.Series | np.ndarray,
-    delta: float = 1e-4,
-    obs_var: float = 1e-3,
+    delta: float = 5e-6,
+    obs_var: float = 1e-2,
     z_window: int = 60,
+    p_init_scale: float = 10.0,
 ) -> pd.DataFrame:
     aligned = pd.concat(
         {
@@ -654,13 +723,31 @@ def fit_kalman_hedge(
             "x": log_x if isinstance(log_x, pd.Series) else pd.Series(log_x),
         },
         axis=1,
-    ).dropna()
+    ).replace([np.inf, -np.inf], np.nan).dropna()
+    n = len(aligned)
+    cols = [
+        "intercept_alpha",
+        "hedge_beta",
+        "kalman_spread",
+        "kalman_pred_std",
+        "kalman_innov_z",
+        "kalman_zscore",
+    ]
+    if n == 0:
+        return pd.DataFrame(columns=cols, index=aligned.index, dtype=float)
+
     y_vals = aligned["y"].to_numpy(dtype=float)
     x_vals = aligned["x"].to_numpy(dtype=float)
-    n = len(aligned)
+
+    # Strictly causal origin centering at t=0 makes Kalman adaptation speed invariant to
+    # asset log-price level (FX ~0.1 vs Gold ~8.0) and eliminates t=0 cold-start offset spikes,
+    # while low Q/R preserves the persistent OU equilibrium spread level rather than 1-day noise.
+    y0 = float(y_vals[0])
+    x0 = float(x_vals[0])
 
     state_dim = 2
-    theta = np.zeros((n, state_dim), dtype=float)
+    theta_centered = np.zeros((n, state_dim), dtype=float)
+    alpha_uncentered = np.zeros(n, dtype=float)
     p_cov = np.zeros((n, state_dim, state_dim), dtype=float)
     r_cov = np.zeros((n, state_dim, state_dim), dtype=float)
     spread = np.zeros(n, dtype=float)
@@ -668,32 +755,33 @@ def fit_kalman_hedge(
     innov_z = np.zeros(n, dtype=float)
 
     theta_init = np.array([0.0, 1.0])
-    p_init = np.eye(state_dim)
+    p_init = float(p_init_scale) * np.eye(state_dim)
     trans_cov = (delta / (1.0 - delta)) * np.eye(state_dim)
 
     for t in range(n):
         if t > 0:
-            theta_pred = theta[t - 1]
+            theta_pred = theta_centered[t - 1]
             r_cov[t] = p_cov[t - 1] + trans_cov
         else:
             theta_pred = theta_init
             r_cov[t] = p_init + trans_cov
 
-        h_t = np.array([1.0, x_vals[t]])
-        err = y_vals[t] - float(h_t @ theta_pred)
+        h_t = np.array([1.0, x_vals[t] - x0])
+        err = (y_vals[t] - y0) - float(h_t @ theta_pred)
         f_t = float(h_t @ r_cov[t] @ h_t.T + obs_var)
         k_t = (r_cov[t] @ h_t.T) / f_t
 
-        theta[t] = theta_pred + k_t * err
+        theta_centered[t] = theta_pred + k_t * err
         p_cov[t] = r_cov[t] - np.outer(k_t, h_t) @ r_cov[t]
+        alpha_uncentered[t] = y0 + theta_centered[t, 0] - theta_centered[t, 1] * x0
 
         spread[t] = err
         pred_std[t] = np.sqrt(f_t)
         innov_z[t] = err / pred_std[t]
 
     df = pd.DataFrame(index=aligned.index)
-    df["intercept_alpha"] = theta[:, 0]
-    df["hedge_beta"] = theta[:, 1]
+    df["intercept_alpha"] = alpha_uncentered
+    df["hedge_beta"] = theta_centered[:, 1]
     df["kalman_spread"] = spread
     df["kalman_pred_std"] = pred_std
     df["kalman_innov_z"] = innov_z
@@ -975,27 +1063,35 @@ def fit_ml_shock_and_signal_quality(
                 n_estimators=n_estimators, max_depth=4, min_samples_leaf=8, random_state=42, n_jobs=1
             )
             clf_shock.fit(x_tr, ys_tr)
+            ml_shock_prob[block_start:block_end] = clf_shock.predict_proba(x_mat[block_start:block_end])[:, 1]
+        else:
+            ml_shock_prob[block_start:block_end] = float(np.mean(ys_tr))
 
         # True meta-labeling: train signal-quality classifier on stretched-spread candidate events
         cand_mask = az_tr >= candidate_z_thresh
-        if int(cand_mask.sum()) >= 25 and len(np.unique(yq_tr[cand_mask])) > 1:
-            clf_qual = RandomForestClassifier(
-                n_estimators=n_estimators, max_depth=4, min_samples_leaf=8, random_state=42, n_jobs=1
-            )
-            clf_qual.fit(x_tr[cand_mask], yq_tr[cand_mask])
-        else:
-            q60 = float(np.quantile(az_tr, 0.60))
-            top_mask = az_tr >= q60
-            if int(top_mask.sum()) >= 20 and len(np.unique(yq_tr[top_mask])) > 1:
+        if int(cand_mask.sum()) >= 25:
+            if len(np.unique(yq_tr[cand_mask])) > 1:
                 clf_qual = RandomForestClassifier(
                     n_estimators=n_estimators, max_depth=4, min_samples_leaf=8, random_state=42, n_jobs=1
                 )
-                clf_qual.fit(x_tr[top_mask], yq_tr[top_mask])
-
-        if clf_shock is not None:
-            ml_shock_prob[block_start:block_end] = clf_shock.predict_proba(x_mat[block_start:block_end])[:, 1]
-        if clf_qual is not None:
-            ml_quality_prob[block_start:block_end] = clf_qual.predict_proba(x_mat[block_start:block_end])[:, 1]
+                clf_qual.fit(x_tr[cand_mask], yq_tr[cand_mask])
+                ml_quality_prob[block_start:block_end] = clf_qual.predict_proba(x_mat[block_start:block_end])[:, 1]
+            else:
+                ml_quality_prob[block_start:block_end] = float(np.mean(yq_tr[cand_mask]))
+        else:
+            q60 = float(np.quantile(az_tr, 0.60))
+            top_mask = az_tr >= q60
+            if int(top_mask.sum()) >= 20:
+                if len(np.unique(yq_tr[top_mask])) > 1:
+                    clf_qual = RandomForestClassifier(
+                        n_estimators=n_estimators, max_depth=4, min_samples_leaf=8, random_state=42, n_jobs=1
+                    )
+                    clf_qual.fit(x_tr[top_mask], yq_tr[top_mask])
+                    ml_quality_prob[block_start:block_end] = clf_qual.predict_proba(x_mat[block_start:block_end])[:, 1]
+                else:
+                    ml_quality_prob[block_start:block_end] = float(np.mean(yq_tr[top_mask]))
+            elif clf_qual is not None:
+                ml_quality_prob[block_start:block_end] = clf_qual.predict_proba(x_mat[block_start:block_end])[:, 1]
 
     out = pd.DataFrame(index=idx)
     out["ml_shock_prob"] = ml_shock_prob
@@ -1036,17 +1132,19 @@ def run_full_backtest(
     cvar_limit: float = 0.025,
     use_cvar_scaling: bool = True,
     fee_bps: float = 10.0,
+    execution_lag: int = 0,
 ) -> dict:
-    ret_y = prices[leg_y].pct_change().fillna(0.0)
-    ret_x = prices[leg_x].pct_change().fillna(0.0)
+    clean_prices = prices[[leg_y, leg_x]].where(prices[[leg_y, leg_x]] > 0)
+    ret_y = clean_prices[leg_y].pct_change().fillna(0.0)
+    ret_x = clean_prices[leg_x].pct_change().fillna(0.0)
 
     df = pd.DataFrame(index=prices.index)
-    df["z"] = kf_df["kalman_zscore"]
-    df["beta"] = kf_df["hedge_beta"]
+    df["z"] = kf_df["kalman_zscore"].reindex(prices.index)
+    df["beta"] = kf_df["hedge_beta"].reindex(prices.index).ffill().fillna(1.0)
     df["high_vol_prob"] = regime_df["high_vol_prob"].reindex(prices.index).ffill().fillna(0.0)
-    df["macro_shock"] = shock_df["macro_shock"]
-    df["micro_shock"] = shock_df["micro_shock"]
-    df["any_shock"] = shock_df["any_shock"]
+    df["macro_shock"] = shock_df["macro_shock"].reindex(prices.index).fillna(False).astype(bool)
+    df["micro_shock"] = shock_df["micro_shock"].reindex(prices.index).fillna(False).astype(bool)
+    df["any_shock"] = shock_df["any_shock"].reindex(prices.index).fillna(False).astype(bool)
 
     if ml_df is not None:
         df["ml_shock_prob"] = ml_df["ml_shock_prob"].reindex(prices.index)
@@ -1103,10 +1201,11 @@ def run_full_backtest(
     df["raw_pos_base"], df["stopped_out_base"] = simulate_positions(use_shock_filter=False, enable_ml=False)
     df["raw_pos_filtered"], df["stopped_out_filtered"] = simulate_positions(use_shock_filter=True, enable_ml=use_ml_gate)
 
-    beta_prev = df["beta"].shift(1).fillna(1.0)
+    eff_shift = 1 + max(0, int(execution_lag))
+    beta_prev = df["beta"].shift(eff_shift).fillna(1.0)
     gross_exposure = 1.0 + beta_prev.abs()
     pair_gross_ret = (ret_y - beta_prev * ret_x) / gross_exposure
-    base_unit_ret = df["raw_pos_base"].shift(1).fillna(0.0) * pair_gross_ret
+    base_unit_ret = df["raw_pos_base"].shift(eff_shift).fillna(0.0) * pair_gross_ret
 
     def _rolling_tail_loss(s: np.ndarray) -> float:
         if len(s) == 0:
@@ -1130,7 +1229,7 @@ def run_full_backtest(
 
     def evaluate_stream(raw_pos_col: str) -> tuple[pd.Series, pd.Series, dict]:
         scaled = df[raw_pos_col] * df["pos_scale"]
-        held_pos = scaled.shift(1).fillna(0.0)
+        held_pos = scaled.shift(eff_shift).fillna(0.0)
 
         w_y = held_pos / gross_exposure
         w_x = -held_pos * beta_prev / gross_exposure
@@ -1271,20 +1370,22 @@ def run_ablation_study(
     fee_bps: float = 10.0,
     z_window: int = 60,
     lang: str = "EN",
+    execution_lag: int = 0,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    log_y = np.log(prices[leg_y])
-    log_x = np.log(prices[leg_x])
+    clean_p = prices[[leg_y, leg_x]].where(prices[[leg_y, leg_x]] > 0).dropna()
+    log_y = np.log(clean_p[leg_y])
+    log_x = np.log(clean_p[leg_x])
 
-    if eval_start is not None and int((prices.index < eval_start).sum()) >= 30:
-        train_idx = prices.index[prices.index < eval_start]
+    if eval_start is not None and int((clean_p.index < eval_start).sum()) >= 30:
+        train_idx = clean_p.index[clean_p.index < eval_start]
     else:
-        split = max(30, len(prices) // 2)
-        train_idx = prices.index[:split]
+        split = max(30, len(clean_p) // 2)
+        train_idx = clean_p.index[:split]
 
     ols = sm.OLS(log_y.loc[train_idx], sm.add_constant(log_x.loc[train_idx])).fit()
     ols_alpha = float(ols.params.iloc[0])
     ols_beta = float(ols.params.iloc[1])
-    ols_spread = log_y - (ols_alpha + ols_beta * log_x)
+    ols_spread = (log_y - (ols_alpha + ols_beta * log_x)).reindex(prices.index)
     rm = ols_spread.rolling(window=z_window, min_periods=20).mean()
     rs = ols_spread.rolling(window=z_window, min_periods=20).std().replace(0.0, np.nan)
 
@@ -1337,6 +1438,7 @@ def run_ablation_study(
             cvar_limit=cvar_limit,
             use_cvar_scaling=use_cvar,
             fee_bps=fee_bps,
+            execution_lag=execution_lag,
         )
         m = bt[stream]
         cum_col = "cum_base" if stream == "base" else "cum_filtered"
@@ -1542,6 +1644,129 @@ CRISIS_WINDOWS = [
 ]
 
 
+def run_async_close_robustness_check(
+    prices: pd.DataFrame,
+    leg_y: str,
+    leg_x: str,
+    kf_df: pd.DataFrame,
+    regime_df: pd.DataFrame,
+    shock_df: pd.DataFrame,
+    ml_df: pd.DataFrame | None = None,
+    eval_start: pd.Timestamp | None = None,
+    z_entry: float = 2.2,
+    z_exit: float = 0.25,
+    z_stop: float = 3.8,
+    max_high_vol_prob: float = 0.45,
+    max_ml_shock_prob: float = 0.60,
+    min_ml_quality_prob: float = 0.48,
+    use_ml_gate: bool = True,
+    cvar_limit: float = 0.025,
+    fee_bps: float = 10.0,
+    lang: str = "TR",
+) -> pd.DataFrame:
+    """Compare T+1 daily, T+2 (1-day lagged) daily, and weekly (W-FRI) execution to test asynchronous close effects."""
+    tr = lang == "TR"
+    rows = []
+
+    for lag_val, lbl in [
+        (0, "1. Günlük Standart (T+1)" if tr else "1. Daily Standard (T+1)"),
+        (1, "2. Günlük +1G Gecikmeli (T+2, Asenkron Koruma)" if tr else "2. Daily +1D Lagged (T+2, Async Guard)"),
+    ]:
+        bt = run_full_backtest(
+            prices,
+            leg_y,
+            leg_x,
+            kf_df,
+            regime_df,
+            shock_df,
+            ml_df=ml_df,
+            eval_start=eval_start,
+            z_entry=z_entry,
+            z_exit=z_exit,
+            z_stop=z_stop,
+            max_high_vol_prob=max_high_vol_prob,
+            max_ml_shock_prob=max_ml_shock_prob,
+            min_ml_quality_prob=min_ml_quality_prob,
+            use_ml_gate=use_ml_gate,
+            cvar_limit=cvar_limit,
+            fee_bps=fee_bps,
+            execution_lag=lag_val,
+        )
+        m = bt["filtered"]
+        rows.append({
+            "Mode": lbl,
+            "OOS_Ret_%": round(m["total_return"] * 100.0, 2),
+            "Sharpe": round(m["sharpe"], 2),
+            "Calmar": round(m["calmar"], 2),
+            "MaxDD_%": round(m["max_dd"] * 100.0, 2),
+            "Trades": int(m["n_trades"]),
+        })
+
+    clean_p = prices[[leg_y, leg_x]].where(prices[[leg_y, leg_x]] > 0).dropna()
+    wk_p = clean_p.resample("W-FRI").last().dropna()
+    if len(wk_p) >= 35:
+        wk_kf = fit_kalman_hedge(np.log(wk_p[leg_y]), np.log(wk_p[leg_x]), z_window=20)
+        wk_reg = pd.DataFrame(
+            {"high_vol_prob": regime_df["high_vol_prob"].resample("W-FRI").last().reindex(wk_p.index).ffill().fillna(0.0)},
+            index=wk_p.index,
+        )
+        wk_sh = pd.DataFrame(
+            {
+                "macro_shock": shock_df["macro_shock"].resample("W-FRI").max().reindex(wk_p.index).fillna(False).astype(bool),
+                "micro_shock": shock_df["micro_shock"].resample("W-FRI").max().reindex(wk_p.index).fillna(False).astype(bool),
+                "any_shock": shock_df["any_shock"].resample("W-FRI").max().reindex(wk_p.index).fillna(False).astype(bool),
+            },
+            index=wk_p.index,
+        )
+        wk_bt = run_full_backtest(
+            wk_p,
+            leg_y,
+            leg_x,
+            wk_kf,
+            wk_reg,
+            wk_sh,
+            ml_df=None,
+            eval_start=eval_start,
+            z_entry=z_entry,
+            z_exit=z_exit,
+            z_stop=z_stop,
+            max_high_vol_prob=max_high_vol_prob,
+            use_ml_gate=False,
+            cvar_limit=cvar_limit * 2.0,
+            fee_bps=fee_bps,
+            execution_lag=0,
+        )
+        # Annualize weekly Sharpe from 252-bar default inside run_full_backtest to 52 weeks/yr
+        wk_eval_mask = (wk_p.index >= eval_start) if (eval_start is not None and int((wk_p.index >= eval_start).sum()) >= 5) else pd.Series(True, index=wk_p.index)
+        wk_ret = wk_bt["backtest_df"]["ret_filtered"].loc[wk_eval_mask]
+        wk_sharpe = float((wk_ret.mean() / wk_ret.std()) * np.sqrt(52.0)) if wk_ret.std() > 0 else 0.0
+        wm = wk_bt["filtered"]
+        rows.append({
+            "Mode": "3. Haftalık Kapanış (W-FRI, Asenkron Koruma)" if tr else "3. Weekly Close (W-FRI, Async Guard)",
+            "OOS_Ret_%": round(wm["total_return"] * 100.0, 2),
+            "Sharpe": round(wk_sharpe, 2),
+            "Calmar": round(wm["calmar"], 2),
+            "MaxDD_%": round(wm["max_dd"] * 100.0, 2),
+            "Trades": int(wm["n_trades"]),
+        })
+
+    return pd.DataFrame(rows)
+
+
+def sort_backtest_table_by_formation(table_df: pd.DataFrame) -> pd.DataFrame:
+    """Rank pair summary rows strictly by Formation-window diagnostics to prevent OOS selection bias."""
+    if table_df is None or table_df.empty:
+        return table_df
+    sort_cols = [c for c in ("Hurst", "Coint_q(FDR)", "Coint_p") if c in table_df.columns]
+    if not sort_cols:
+        return table_df.reset_index(drop=True)
+    return table_df.sort_values(
+        by=sort_cols,
+        ascending=[True] * len(sort_cols),
+        na_position="last",
+    ).reset_index(drop=True)
+
+
 def evaluate_single_pair_stats(
     formation_prices: pd.DataFrame,
     leg_y: str,
@@ -1549,25 +1774,25 @@ def evaluate_single_pair_stats(
     market_label: str = "CUSTOM",
     profile_name: str = "Custom",
 ) -> dict:
-    log_p = np.log(formation_prices[[leg_y, leg_x]].dropna())
+    pos_p = formation_prices[[leg_y, leg_x]].where(formation_prices[[leg_y, leg_x]] > 0).dropna()
+    log_p = np.log(pos_p).replace([np.inf, -np.inf], np.nan).dropna()
     _, p_ab, _ = coint(log_p[leg_y], log_p[leg_x])
     _, p_ba, _ = coint(log_p[leg_x], log_p[leg_y])
 
     p_ab_val = 1.0 if np.isnan(p_ab) else float(p_ab)
     p_ba_val = 1.0 if np.isnan(p_ba) else float(p_ba)
     if p_ab_val <= p_ba_val:
-        y_opt, x_opt, p_val = leg_y, leg_x, p_ab_val
+        y_opt, x_opt, raw_p = leg_y, leg_x, p_ab_val
     else:
-        y_opt, x_opt, p_val = leg_x, leg_y, p_ba_val
+        y_opt, x_opt, raw_p = leg_x, leg_y, p_ba_val
+
+    p_val = _sidak_two_way_pvalue(raw_p)
 
     ols = sm.OLS(log_p[y_opt], sm.add_constant(log_p[x_opt])).fit()
     beta = float(ols.params.iloc[1])
-    spread = log_p[y_opt] - beta * log_p[x_opt]
+    ols_spread = log_p[y_opt] - beta * log_p[x_opt]
 
-    adf_pval = _safe_adfuller_pval(spread)
-    kpss_pval = check_kpss_pvalue(spread)
-    half_life = compute_half_life(spread)
-    hurst = compute_hurst_exponent(spread)
+    adf_pval, kpss_pval, half_life, hurst = _traded_spread_diagnostics(log_p[y_opt], log_p[x_opt])
 
     def _check_cfg(cfg: dict) -> bool:
         return bool(
@@ -1588,13 +1813,16 @@ def evaluate_single_pair_stats(
         "pair_type": describe_pair_type(y_opt, x_opt),
         "leg_y": y_opt,
         "leg_x": x_opt,
+        "coint_pvalue_raw": float(raw_p),
         "coint_pvalue": float(p_val),
-        "coint_qvalue": float(p_val),
-        "adf_pvalue": float(adf_pval),
-        "kpss_pvalue": float(kpss_pval),
-        "half_life": float(half_life),
-        "hurst": float(hurst),
+        "coint_qvalue": float("nan"),
+        "adf_pvalue": adf_pval,
+        "kpss_pvalue": kpss_pval,
+        "half_life": half_life,
+        "hurst": hurst,
         "ols_beta": beta,
+        "ols_half_life": float(compute_half_life(ols_spread)),
+        "ols_hurst": float(compute_hurst_exponent(ols_spread)),
         "passes_relaxed": passes_relaxed,
         "passes_profile": passes_profile,
         "swapped_order": bool(y_opt != leg_y),
@@ -1725,11 +1953,14 @@ if __name__ == "__main__":
                 max_half_life=f_cfg["max_half_life"],
                 max_hurst=f_cfg["max_hurst"],
                 min_kpss_pvalue=f_cfg["min_kpss_pvalue"],
+                fdr_q_threshold=f_cfg["fdr_q_threshold"],
             )
 
             for pair in pairs:
                 y_sym, x_sym = pair["leg_y"], pair["leg_x"]
-                pair_prices = prices_df[[y_sym, x_sym]].dropna()
+                pair_prices = prices_df[[y_sym, x_sym]].where(prices_df[[y_sym, x_sym]] > 0).dropna()
+                if len(pair_prices) < 60:
+                    continue
                 pair_vols = volumes_df[[y_sym, x_sym]].reindex(pair_prices.index).fillna(0.0)
                 pair_highs = highs_df[[y_sym, x_sym]].reindex(pair_prices.index).fillna(pair_prices)
                 pair_lows = lows_df[[y_sym, x_sym]].reindex(pair_prices.index).fillna(pair_prices)
@@ -1784,8 +2015,11 @@ if __name__ == "__main__":
                     "MLBlk": bt["ml_blocked_days"],
                 })
 
-                if best_run is None or bt["filtered"]["sharpe"] > best_run["sharpe"]:
+                # Select representative run strictly by formation-window score (zero OOS selection bias)
+                form_score = (pair["hurst"], pair["coint_qvalue"], pair["coint_pvalue"])
+                if best_run is None or form_score < best_run["form_score"]:
                     best_run = {
+                        "form_score": form_score,
                         "sharpe": bt["filtered"]["sharpe"],
                         "label": f"[{prof_name} | {m_name}] {y_sym} vs {x_sym}",
                         "kf_df": kf_df.dropna(),
@@ -1794,8 +2028,11 @@ if __name__ == "__main__":
                     }
 
     if summary_rows:
-        results_table = pd.DataFrame(summary_rows).sort_values(by=["Profile", "FiltSharpe"], ascending=[True, False])
-        print("\n=== FULL OOS ML + REGIME + MACRO/MICRO SHOCK PIPELINE SUMMARY ===")
+        results_table = pd.DataFrame(summary_rows).sort_values(
+            by=["Profile", "Hurst", "Coint_q", "Coint_p"],
+            ascending=[True, True, True, True],
+        )
+        print("\n=== FULL OOS ML + REGIME + MACRO/MICRO SHOCK PIPELINE SUMMARY (RANKED BY FORMATION METRICS) ===")
         print(results_table.to_string(index=False))
 
         if best_run is not None:

@@ -10,8 +10,8 @@ Hisse senetleri (BIST, S&P 500, Avrupa), **Forex**, **Emtialar**, **kur-düzeltm
 
 ```mermaid
 flowchart LR
-    A["Veri Katmanı\n(Hisse / FX / Emtia + FX→USD)"] --> B["Formation Penceresi\nÇift Yönlü Engle-Granger\nADF + KPSS(c) + BH-FDR\nHalf-Life & Hurst"]
-    B --> C["Kalman Filtresi\n(Prior Innovation & Dinamik β)"]
+    A["Veri Katmanı\n(Pozitif Fiyat & Çift Bazlı Hizalama\nHisse / FX / Emtia + FX→USD)"] --> B["Formation Penceresi\nÇift Yönlü Engle-Granger (Šidák)\nBH-FDR q-Filtresi + ADF + KPSS(c)\nİşlem Serisi Half-Life & Hurst"]
+    B --> C["Yavaş Uyarlamalı Kalman\n(Başlangıç-Merkezli Spread Seviyesi\n& Ölçek-Bağımsız Dinamik β)"]
     C --> D["Walk-Forward Markov\n(Hamilton Filter + Çökme Koruması)"]
     C --> E["Makro / Mikro Şok\n(Yönlü Makro + Parkinson OHLC\n+ Geçmiş Bilanço Tarihleri)"]
     D --> F["Walk-Forward ML\n(Şok Modeli + Meta-Labeling\n& XAI Özellik Önemi)"]
@@ -39,20 +39,22 @@ flowchart LR
 
 ## İstatistiksel ve Kantitatif Metodoloji
 
-1. **Formation / Out-of-Sample (OOS) Ayrımı:**
-   Çift seçimi yalnızca ilk `formation_ratio` (varsayılan %50) penceresinde yapılır. Tüm performans metrikleri (Getiri, Sharpe, Calmar, MaxDD, CVaR95, İşlem Sayısı) yalnızca görülmemiş OOS döneminde hesaplanır.
+1. **Formation / Out-of-Sample (OOS) Ayrımı ve Sıralama Disiplini:**
+   Çift seçimi **ve sıralaması** yalnızca ilk `formation_ratio` (varsayılan %50) penceresindeki istatistiklerle (`Hurst`, `BH-FDR q`, `Coint p`) yapılır. İzleme listesi ve CLI varsayılan çift seçimi OOS Sharpe'a göre değil Formation sıralamasına göre dizilir; böylece ilk gösterilen çiftte *sunum/seçim yanlılığı (selection bias)* oluşmaz. Tüm performans metrikleri (Getiri, Sharpe, Calmar, MaxDD, CVaR95, İşlem Sayısı) yalnızca görülmemiş OOS döneminde hesaplanır.
 
-2. **Çift Yönlü Engle-Granger + Çoklu Test Düzeltmesi (BH-FDR):**
-   Eşbütünleşme testi simetrik olmadığı için her çift `(Y, X)` ve `(X, Y)` olarak iki yönde test edilir ve düşük p-değerli yön seçilir. Aynı evrendeki onlarca testten doğan Tip-I hata (*p-hacking*) riski için **Benjamini-Hochberg FDR (`q`-değeri)** raporlanır.
+2. **Çift Yönlü Engle-Granger (Šidák) + Aktif Çoklu Test Filtresi (BH-FDR):**
+   Eşbütünleşme testi simetrik olmadığı için her çift `(Y, X)` ve `(X, Y)` olarak iki yönde test edilir; düşük p-değeri iki yönlü **Šidák düzeltmesi** ($p_{\text{adj}} = 1 - (1 - p_{\min})^2$) ile düzeltilir. Aynı evrendeki onlarca testten doğan Tip-I hata (*p-hacking*) riskini önlemek için **Benjamini-Hochberg FDR (`q`-değeri)** hesaplanır ve doğrudan **eleme filtresinde aktif koşul olarak** uygulanır (`Strict: q <= 0.05`, `Relaxed: q <= 0.15`, `Exploratory: q <= 0.25`). Tek çiftin incelendiği `CUSTOM` modda çoklu tarama yapılmadığı için `FDR q` alanı boş (`—`) bırakılır.
 
-3. **Durağanlık, Geri Dönüş Hızı ve Bellek:**
+3. **İşlem Serisi Üzerinde Durağanlık, Geri Dönüş Hızı ve Bellek:**
    - **ADF** ($H_0$: birim kök var) + **KPSS (`regression="c"`)** ($H_0$: sabit ortalama etrafında durağanlık var; doğrusal trendli sahte spreadleri reddeder)
    - **Ornstein-Uhlenbeck Half-Life:** $-\ln(2) / \lambda$
    - **Hurst Üssü:** $H < 0.50$ (ortalamaya dönen seri)
+   - Tüm bu metrikler yalnızca statik OLS kalıntısında değil, **doğrudan üzerinde işlem yapılan Kalman spread serisinde** (başlangıç ısınma barları sonrasında) ölçülür ve raporlanır.
 
-4. **Kalman Filtresi — Prior Innovation:**
-   Spread, durum vektörü $\theta_t = [\alpha_t, \beta_t]^T$ güncellenmeden **önceki** bir adım ileri tahmin hatası (*prior innovation*) olarak kaydedilir:
-   $$e_t = y_t - H_t \hat{\theta}_{t|t-1}$$
+4. **Kalman Filtresi — Başlangıç-Merkezli Yavaş Uyarlamalı Spread Seviyesi:**
+   Durum vektörü, nedensel başlangıç merkezlemesi ($\tilde{y}_t = y_t - y_0$, $\tilde{x}_t = x_t - x_0$) ile varlık fiyat ölçeğinden (`EURUSD ~ 1.1` vs `GC=F ~ 2700`) bağımsız hale getirilir ve düşük durum/gözlem gürültü oranıyla ($\delta = 5 \times 10^{-6}, R = 10^{-2}, P_0 = 10 I_2$) güncellenir:
+   $$e_t = (y_t - y_0) - \tilde{H}_t \hat{\tilde{\theta}}_{t|t-1}$$
+   Böylece filtre günlük OU sapmalarını sabit terime emerek 1 günlük gürültüye indirgemez; yapısal hedge oranı $\beta_t$'yi yavaşça izlerken gerçek denge spread seviyesinin kalıcılığını (otokorelasyonunu ve yarı ömrünü) korur.
 
 5. **Walk-Forward Markov Rejim Değişimi:**
    İki rejimli (düşük/yüksek varyans) Markov-Switching modeli genişleyen pencerede periyodik olarak yeniden tahmin edilir ve yeni blok yalnızca **ileri Hamilton filtresi** (`.filter()`) ile olasılıklandırılır. Tek-rejimli sakin dönemlerde varyans çökmesine karşı istatistiksel ayrım testi ve nedensel volatilite-oranı *fallback* koruması devrededir.
@@ -70,6 +72,13 @@ flowchart LR
    - Stop-loss sonrası spread `|Z| <= z_exit` bölgesine dönene kadar yeniden girişi engelleyen *whipsaw kilidi*
    - Rolling **%95 CVaR (Expected Shortfall)** ile pozisyon ölçekleme
    - Çoklu-çift portföyde Eşit Ağırlık (`1/N`) vs nedensel **Inverse-Vol Risk Parity** ($w_{i,t} \propto 1/\sigma_{i,t-1}$)
+
+9. **Veri Sağlamlığı, Asenkron Borsa Saatleri ve Metodolojik Sınırlar:**
+   - **Negatif / Sıfır Fiyat Koruması:** Logaritmik dönüşüm öncesinde `<= 0` fiyatlar (örn. Nisan 2020 negatif WTI kontratı) otomatik olarak ayıklanır.
+   - **Çift Bazlı Eksik Veri Hizalama:** Evren genelinde `dropna(how="any")` uygulanmaz; kısa geçmişli yeni halka arz semboller diğer çiftlerin tarihsel penceresini kısaltmaz.
+   - **Şeffaf Bilanço Takvimi Uyarıları:** Yahoo Finance bilanço takvimi erişim hataları sessizce yutulmaz, kaydedilir ve arayüzde kullanıcıya bildirilir.
+   - **Asenkron Kapanış Sağlamlık Kontrolü:** Farklı saat dilimlerinde kapanan çapraz piyasa/varlık çiftlerinde (`BIST`, `Avrupa`, `ABD`) yapay ortalamaya dönüş riskini sınamak için **+1 Gün Gecikmeli Yürütme (`T+2`)** ve **Haftalık (`W-FRI`)** sağlamlık tablosu otomatik üretilir.
+   - **Maliyet Modeli Kapsamı:** `fee_bps` çift bacak komisyon/bid-ask spread ve günlük beta dengelemesini kapsar; **açığa satış ödünç alma (short-borrow) faizi, marjin fonlama maliyeti ve sürekli vadeli kontratların (`=F`) vade geçiş (roll yield) farkları** hesaba dahil değildir.
 
 ---
 
@@ -114,7 +123,7 @@ Projeyi GitHub'a yükledikten sonra [share.streamlit.io](https://share.streamlit
    *ADF'nin sıfır hipotezi birim kök varlığı (durağan dışılık), KPSS'nin (`regression="c"`) sıfır hipotezi ise sabit ortalama etrafında durağanlıktır. İkisini birlikte geçmek hem yanlış pozitif oranını azaltır hem de doğrusal trend içeren sahte spreadleri eler.*
 
 3. **Onlarca çifti aynı anda test ediyorsunuz, p-hacking sorununu nasıl çözdünüz?**
-   *Tüm aday çiftlere Benjamini-Hochberg FDR düzeltmesi uygulayıp ham `p`-değerinin yanında `FDR q`-değerini raporluyoruz.*
+   *Önce her çiftin iki yönlü Engle-Granger testinden seçilen minimum p-değerine Šidák düzeltmesi ($1 - (1 - p)^2$) uyguluyoruz; ardından tüm aday çiftlere Benjamini-Hochberg FDR düzeltmesi uygulayıp `coint_qvalue` eşiklerini doğrudan eleme filtresinde zorunlu koşul olarak kullanıyoruz. Ayrıca çiftlerin sıralaması OOS Sharpe'a göre değil yalnızca Formation metriklerine göre yapılıyor.*
 
 4. **Forex piyasasında hacim verisi sıfırken mikro-şok filtreniz nasıl çalışıyor?**
    *Hacim verisinin yetersiz olduğu varlıklarda otomatik olarak OHLC tabanlı Parkinson gün içi aralık volatilitesine geçiyoruz; böylece hem merkez bankası/haber sıçramaları hem düz tatil barları yakalanıyor.*
@@ -124,3 +133,6 @@ Projeyi GitHub'a yükledikten sonra [share.streamlit.io](https://share.streamlit
 
 6. **Tek bir çift yerine neden çoklu-çift portföyü kurdunuz?**
    *Tek bir çiftin eşbütünleşme ilişkisi kırıldığında büyük drawdown oluşabilir. Düşük korelasyonlu $N$ çifti Inverse-Vol Risk Parity ile birleştirmek portföy varyansını düşürür, Sharpe ve Calmar oranlarını iyileştirir.*
+
+7. **Çapraz piyasalarda (örn. BIST vs Avrupa/ABD) farklı kapanış saatleri yapay sinyal üretmiyor mu?**
+   *Günlük kapanış saatleri arasındaki fark yapay lead-lag etkisi yaratabileceği için çapraz piyasa ve çapraz varlık çiftlerinde otomatik olarak Standart Günlük (`T+1`), +1 Gün Gecikmeli (`T+2`) ve Haftalık (`W-FRI`) yürütme sonuçlarını yan yana karşılaştıran sağlamlık kontrolü sunuyoruz.*

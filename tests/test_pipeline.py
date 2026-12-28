@@ -524,5 +524,196 @@ def test_futures_uses_ohlc_parkinson_and_median_volume():
     assert float((valid_probs > 0.60).mean()) < 0.25
 
 
+def test_kalman_spread_preserves_ou_persistence_and_scale_invariance():
+    rng = np.random.default_rng(101)
+    T = 500
+    dates = pd.bdate_range("2023-01-02", periods=T)
+    dx = np.cumsum(rng.normal(0, 0.012, T))
+    ou = np.zeros(T)
+    for t in range(1, T):
+        ou[t] = 0.90 * ou[t - 1] + rng.normal(0, 0.010)
+
+    # FX scale (x0 ~ 0.1) vs Commodity/Gold scale (x0 ~ 8.0)
+    lx_fx = 0.10 + dx
+    ly_fx = 0.05 + 1.25 * lx_fx + ou
+    lx_au = 8.00 + dx
+    ly_au = 1.50 + 1.25 * lx_au + ou
+
+    kf_fx = gpt.fit_kalman_hedge(pd.Series(ly_fx, index=dates), pd.Series(lx_fx, index=dates))
+    kf_au = gpt.fit_kalman_hedge(pd.Series(ly_au, index=dates), pd.Series(lx_au, index=dates))
+
+    # Origin-centered Kalman spread & Z-score must be invariant to log-price offset
+    assert np.allclose(kf_fx["kalman_spread"].to_numpy(), kf_au["kalman_spread"].to_numpy(), atol=1e-10)
+    assert np.allclose(kf_fx["kalman_zscore"].to_numpy(), kf_au["kalman_zscore"].to_numpy(), equal_nan=True, atol=1e-10)
+
+    # Spread autocorrelation and Z-score correlation with true OU spread must remain high
+    sp = kf_fx["kalman_spread"].iloc[80:].to_numpy()
+    ac_kalman = float(np.corrcoef(sp[1:], sp[:-1])[0, 1])
+    ou_ser = pd.Series(ou, index=dates)
+    z_true = ((ou_ser - ou_ser.rolling(60, min_periods=20).mean()) / ou_ser.rolling(60, min_periods=20).std()).iloc[80:]
+    z_corr = float(np.corrcoef(kf_fx["kalman_zscore"].iloc[80:].to_numpy(), z_true.to_numpy())[0, 1])
+    assert ac_kalman > 0.80
+    assert z_corr > 0.85
+
+    # Reported half-life and Hurst in scan_cointegrated_pairs match the traded Kalman spread diagnostics
+    p_df = pd.DataFrame({"Y": np.exp(ly_fx), "X": np.exp(lx_fx)}, index=dates)
+    scanned = gpt.scan_cointegrated_pairs(
+        p_df.iloc[:250], "SYNTH", "Strict", pvalue_threshold=0.05, fdr_q_threshold=0.05
+    )
+    assert len(scanned) == 1
+    _, _, exp_hl, exp_hurst = gpt._traded_spread_diagnostics(
+        np.log(p_df["Y"].iloc[:250]), np.log(p_df["X"].iloc[:250])
+    )
+    assert np.isclose(scanned[0]["half_life"], exp_hl)
+    assert np.isclose(scanned[0]["hurst"], exp_hurst)
+
+
+def test_sidak_fdr_active_filtering_and_custom_nan_qvalue(monkeypatch):
+    # 1. Sidak two-way p-value adjustment
+    assert np.isclose(gpt._sidak_two_way_pvalue(0.025), 1.0 - 0.975 ** 2)
+
+    # 2. Custom single-pair mode sets coint_qvalue to NaN (not raw p-value)
+    _, prices, _, _ = _make_synthetic_cointegrated_data(T=260, beta_true=1.2, seed=42)
+    c_stats = gpt.evaluate_single_pair_stats(prices.iloc[:150], "Y", "X")
+    assert np.isnan(c_stats["coint_qvalue"])
+    assert c_stats["coint_pvalue"] >= c_stats["coint_pvalue_raw"]
+
+    # 3. BH-FDR q-value threshold actively filters out borderline p-values diluted by multiple testing
+    rng = np.random.default_rng(77)
+    T = 220
+    dates = pd.bdate_range("2023-01-02", periods=T)
+    # 6 independent random walks -> 15 candidate pairs
+    cols = {f"S{i}": np.exp(np.cumsum(rng.normal(0, 0.015, T)) + 4.0) for i in range(6)}
+    ou = np.zeros(T)
+    for t in range(1, T):
+        ou[t] = 0.80 * ou[t - 1] + rng.normal(0, 0.01)
+    cols["S1"] = np.exp(1.1 * np.log(cols["S0"]) + ou)
+    u_df = pd.DataFrame(cols, index=dates)
+
+    # Force pair (S0, S1) to have raw p = 0.015 -> Sidak p ~ 0.0298 (< 0.05), while other 14 pairs have p = 0.60
+    # Across 15 pairs, BH-FDR q for (S0, S1) = 15 * 0.0298 = 0.447 (> 0.05, <= 0.50)
+    def _mock_coint(s1, s2):
+        if {s1.name, s2.name} == {"S0", "S1"}:
+            return -3.5, 0.015, [-3.9, -3.3, -3.0]
+        return -1.0, 0.60, [-3.9, -3.3, -3.0]
+
+    monkeypatch.setattr(gpt, "coint", _mock_coint)
+    strict_res = gpt.scan_cointegrated_pairs(
+        u_df, "SYNTH", "Strict", pvalue_threshold=0.05, fdr_q_threshold=0.05,
+        min_half_life=0.5, max_half_life=80.0, max_hurst=0.70, min_kpss_pvalue=0.0,
+    )
+    wide_q_res = gpt.scan_cointegrated_pairs(
+        u_df, "SYNTH", "Relaxed", pvalue_threshold=0.05, fdr_q_threshold=0.50,
+        min_half_life=0.5, max_half_life=80.0, max_hurst=0.70, min_kpss_pvalue=0.0,
+    )
+    assert len(strict_res) == 0
+    assert len(wide_q_res) == 1
+
+
+def test_watchlist_ranked_by_formation_metrics_not_oos_sharpe():
+    sample = pd.DataFrame([
+        {
+            "Pair": "KO / PEP",
+            "Hurst": 0.46,
+            "Coint_q(FDR)": 0.04,
+            "Coint_p": 0.02,
+            "FiltSharpe": 2.45,
+        },
+        {
+            "Pair": "XOM / CVX",
+            "Hurst": 0.28,
+            "Coint_q(FDR)": 0.01,
+            "Coint_p": 0.005,
+            "FiltSharpe": -0.35,
+        },
+        {
+            "Pair": "V / MA",
+            "Hurst": 0.28,
+            "Coint_q(FDR)": 0.03,
+            "Coint_p": 0.015,
+            "FiltSharpe": 3.10,
+        },
+    ])
+    ranked = gpt.sort_backtest_table_by_formation(sample)
+    # Must rank strictly by Formation (Hurst, Coint_q(FDR), Coint_p) ascending, ignoring OOS FiltSharpe
+    assert ranked["Pair"].tolist() == ["XOM / CVX", "V / MA", "KO / PEP"]
+
+    # Custom mode NaN q-value must not crash sorting
+    custom_df = pd.DataFrame([
+        {"Pair": "GC=F / SI=F", "Hurst": 0.34, "Coint_q(FDR)": np.nan, "Coint_p": 0.012, "FiltSharpe": 1.1}
+    ])
+    ranked_custom = gpt.sort_backtest_table_by_formation(custom_df)
+    assert len(ranked_custom) == 1 and np.isnan(ranked_custom["Coint_q(FDR)"].iloc[0])
+
+
+def test_negative_prices_pairwise_missing_data_and_event_error_logging(monkeypatch):
+    dates, prices, volumes, macro = _make_synthetic_cointegrated_data(T=300, beta_true=1.2, seed=64)
+
+    # 1. Negative price (WTI Apr 2020 style) + late IPO column with 240 leading NaNs
+    dirty = prices.copy()
+    dirty.loc[dates[45], "Y"] = -37.63
+    dirty.loc[dates[90], "X"] = 0.0
+    dirty["LATE_IPO"] = np.nan
+    dirty.loc[dates[240:], "LATE_IPO"] = 50.0
+
+    scanned = gpt.scan_cointegrated_pairs(
+        dirty.iloc[:200], "COMMODITIES", "Relaxed",
+        pvalue_threshold=0.08, fdr_q_threshold=0.20, min_half_life=1.0, max_half_life=50.0, max_hurst=0.55,
+    )
+    assert any({p["leg_y"], p["leg_x"]} == {"Y", "X"} for p in scanned)
+
+    c_stats = gpt.evaluate_single_pair_stats(dirty.iloc[:200], "Y", "X")
+    assert np.isfinite(c_stats["coint_pvalue"])
+
+    # normalize_ohlc_to_usd must not truncate older symbols because LATE_IPO has leading NaNs
+    usd_p, _, _, _ = gpt.normalize_ohlc_to_usd(dirty, dirty * 1.01, dirty * 0.99, {})
+    assert len(usd_p) == len(dirty)
+
+    # 2. Earnings fetch failure must be recorded in prices.attrs["failed_event_symbols"]
+    raw_cols = pd.MultiIndex.from_product([["Close", "Volume", "High", "Low"], ["KO", "PEP"]])
+    raw_df = pd.DataFrame(100.0, index=dates[:50], columns=raw_cols)
+
+    class _BrokenTicker:
+        def __init__(self, sym):
+            self.sym = sym
+
+        def get_earnings_dates(self, limit=24):
+            raise RuntimeError("Yahoo rate limit")
+
+        @property
+        def calendar(self):
+            raise RuntimeError("Calendar endpoint down")
+
+    monkeypatch.setattr(gpt.yf, "download", lambda *a, **kw: raw_df)
+    monkeypatch.setattr(gpt.yf, "Ticker", _BrokenTicker)
+    p_out, _, _, _, _, ev_map = gpt.fetch_market_data(["KO", "PEP"], "^VIX", "2023-01-01", "2023-04-01")
+    assert p_out.attrs.get("failed_event_symbols") == ["KO", "PEP"]
+    assert ev_map == {"KO": [], "PEP": []}
+
+
+def test_async_close_robustness_execution_lag_and_devcontainer():
+    assert gpt.is_async_market_pair("THYAO.IS", "LHA.DE") is True
+    assert gpt.is_async_market_pair("GC=F", "XOM") is True
+    assert gpt.is_async_market_pair("KO", "PEP") is False
+
+    dates, prices, volumes, macro = _make_synthetic_cointegrated_data(T=320, beta_true=1.2, seed=88)
+    kf = gpt.fit_kalman_hedge(np.log(prices["Y"]), np.log(prices["X"]))
+    reg = pd.DataFrame({"high_vol_prob": 0.1}, index=dates)
+    sh = gpt.compute_macro_and_micro_shocks(prices, volumes, macro, {"Y": [], "X": []}, "Y", "X")
+
+    rob_df = gpt.run_async_close_robustness_check(
+        prices, "Y", "X", kf, reg, sh, ml_df=None, eval_start=dates[160], use_ml_gate=False, lang="TR"
+    )
+    assert len(rob_df) == 3
+    assert list(rob_df.columns) == ["Mode", "OOS_Ret_%", "Sharpe", "Calmar", "MaxDD_%", "Trades"]
+
+    # Verify .devcontainer/devcontainer.json does not disable CORS or XSRF protection
+    devc_path = os.path.join(PROJECT_ROOT, ".devcontainer", "devcontainer.json")
+    with open(devc_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    assert "enableCORS" not in content
+    assert "enableXsrfProtection" not in content
+
+
 
 

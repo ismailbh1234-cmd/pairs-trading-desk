@@ -27,10 +27,13 @@ from global_pairs_trading import (
     fit_ml_shock_and_signal_quality,
     format_pair_label,
     format_ticker_label,
+    is_async_market_pair,
     run_ablation_study,
+    run_async_close_robustness_check,
     run_crisis_stress_test,
     run_full_backtest,
     scan_cointegrated_pairs,
+    sort_backtest_table_by_formation,
 )
 
 _init_lang = st.session_state.get("lang_ctrl", "TR")
@@ -117,6 +120,12 @@ TEXTS = {
         "custom_coint_pass": "Seçili filtre profilindeki eşbütünleşme kriterlerini geçti.",
         "custom_coint_warn": "Uyarı: Bu çift seçili filtre profilindeki eşbütünleşme/durağanlık eşiklerini geçemedi; sonuçlar keşif amaçlıdır.",
         "missing_fx_warn": "Bazı döviz kurları indirilemediği için USD'ye çevrilemeyen semboller hariç tutuldu:",
+        "failed_events_warn": "Bilanço takvimi alınamayan semboller (bilanço mikro-şok penceresi bu sembollerde devre dışı):",
+        "wl_rank_note": "Sıralama: Formation (Hurst & FDR q)",
+        "exec_lag": "Ek Yürütme Gecikmesi (Gün)",
+        "async_sub": "Asenkron Borsa Kapanışı Sağlamlık Kontrolü",
+        "async_cap": "Farklı zaman dilimlerinde kapanan bacaklar için Standart Günlük (T+1), +1 Gün Gecikmeli (T+2) ve Haftalık (W-FRI) yürütme karşılaştırması.",
+        "cost_note": "Maliyet notu: Komisyon/spread ve günlük beta dengelemesi dahildir; açığa satış ödünç, fonlama ve vadeli kontrat vade geçiş (roll) maliyetleri hariçtir.",
         "stress_sub": "Kriz Stres Testi",
         "stress_cap": "Tarihsel şok dönemlerinde ve en yüksek volatiliteli 30 günlük OOS penceresinde Baz vs Tam Filtreli koruma karşılaştırması (DD Koruma % > 0 = daha az kayıp).",
         "stress_empty": "Bu tarih aralığında örtüşen bir stres dönemi bulunamadı.",
@@ -199,6 +208,7 @@ TEXTS = {
             "DD_Saved_%": "DD Koruma %",
             "Shock_Days": "Şok Günü",
             "Blocked_Days": "Engellenen",
+            "Mode": "Yürütme Modu",
         },
     },
     "EN": {
@@ -246,6 +256,12 @@ TEXTS = {
         "custom_coint_pass": "Passed cointegration criteria for the selected filter profile.",
         "custom_coint_warn": "Note: This pair did not pass the selected cointegration/stationarity profile thresholds; results are exploratory.",
         "missing_fx_warn": "Some FX rates could not be fetched; non-convertible symbols were excluded:",
+        "failed_events_warn": "Earnings calendar unavailable for symbols (earnings micro-shock window inactive for these):",
+        "wl_rank_note": "Ranked by Formation (Hurst & FDR q)",
+        "exec_lag": "Extra Execution Lag (Days)",
+        "async_sub": "Asynchronous Market Close Robustness Check",
+        "async_cap": "Standard Daily (T+1), +1-Day Lagged (T+2), and Weekly (W-FRI) execution comparison across different market closing hours.",
+        "cost_note": "Cost note: Includes two-leg execution/spread and daily beta rebalancing; excludes short-borrow, margin funding, and futures roll costs.",
         "stress_sub": "Crisis Stress Test",
         "stress_cap": "Base vs Full Filtered protection during historical shocks and peak 30-day OOS volatility (DD Saved % > 0 = smaller drawdown).",
         "stress_empty": "No stress windows overlap with the selected date range.",
@@ -328,6 +344,7 @@ TEXTS = {
             "DD_Saved_%": "DD Saved %",
             "Shock_Days": "Shock Days",
             "Blocked_Days": "Blocked",
+            "Mode": "Execution Mode",
         },
     },
 }
@@ -845,8 +862,10 @@ def cached_screened_pairs(
     f_cfg = FILTER_PROFILES[profile_name]
 
     split_idx = int(len(prices_df) * formation_ratio)
+    missing_fx = prices_df.attrs.get("missing_fx_currencies", [])
+    failed_events = prices_df.attrs.get("failed_event_symbols", [])
     if split_idx < 40 or (len(prices_df) - split_idx) < 40:
-        return [], None, prices_df.attrs.get("missing_fx_currencies", [])
+        return [], None, missing_fx, failed_events
 
     formation_prices = prices_df.iloc[:split_idx]
     oos_start = prices_df.index[split_idx]
@@ -860,8 +879,9 @@ def cached_screened_pairs(
         max_half_life=f_cfg["max_half_life"],
         max_hurst=f_cfg["max_hurst"],
         min_kpss_pvalue=f_cfg["min_kpss_pvalue"],
+        fdr_q_threshold=f_cfg["fdr_q_threshold"],
     )
-    return pairs, oos_start, prices_df.attrs.get("missing_fx_currencies", [])
+    return pairs, oos_start, missing_fx, failed_events
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -879,7 +899,7 @@ def cached_single_pair_model(
     f_cfg = FILTER_PROFILES[profile_name]
     m_cfg = MARKET_CONFIGS[market_name]
 
-    pair_prices = prices_df[[y_sym, x_sym]].dropna()
+    pair_prices = prices_df[[y_sym, x_sym]].where(prices_df[[y_sym, x_sym]] > 0).dropna()
     pair_vols = volumes_df[[y_sym, x_sym]].reindex(pair_prices.index).fillna(0.0)
     pair_highs = highs_df[[y_sym, x_sym]].reindex(pair_prices.index).fillna(pair_prices)
     pair_lows = lows_df[[y_sym, x_sym]].reindex(pair_prices.index).fillna(pair_prices)
@@ -941,13 +961,14 @@ def cached_custom_pair_bundle(
         macro_fallback=macro_fb,
     )
     missing_fx_currs = prices_df.attrs.get("missing_fx_currencies", [])
+    failed_event_syms = prices_df.attrs.get("failed_event_symbols", [])
     if prices_df.empty or y_sym not in prices_df.columns or x_sym not in prices_df.columns:
-        return [], None, False, 10.0, missing_fx_currs
+        return [], None, False, 10.0, missing_fx_currs, failed_event_syms
 
-    pair_prices = prices_df[[y_sym, x_sym]].dropna()
+    pair_prices = prices_df[[y_sym, x_sym]].where(prices_df[[y_sym, x_sym]] > 0).dropna()
     split_idx = int(len(pair_prices) * formation_ratio)
     if split_idx < 40 or (len(pair_prices) - split_idx) < 40:
-        return [], None, False, 10.0, missing_fx_currs
+        return [], None, False, 10.0, missing_fx_currs, failed_event_syms
 
     formation_prices = pair_prices.iloc[:split_idx]
     oos_start = pair_prices.index[split_idx]
@@ -991,7 +1012,14 @@ def cached_custom_pair_bundle(
         "shock_df": shock_df,
         "ml_df": ml_df,
     }]
-    return bundle, oos_start, bool(shock_df["uses_ohlc_proxy"].iloc[-1]), fee_default, missing_fx_currs
+    return (
+        bundle,
+        oos_start,
+        bool(shock_df["uses_ohlc_proxy"].iloc[-1]),
+        fee_default,
+        missing_fx_currs,
+        failed_event_syms,
+    )
 
 
 def evaluate_market_backtests(
@@ -1007,6 +1035,7 @@ def evaluate_market_backtests(
     cvar_limit: float,
     fee_bps: float,
     lang: str = "TR",
+    execution_lag: int = 0,
 ):
     rows = []
     details_map = {}
@@ -1041,6 +1070,7 @@ def evaluate_market_backtests(
             use_ml_gate=use_ml_gate,
             cvar_limit=cvar_limit,
             fee_bps=fee_bps,
+            execution_lag=execution_lag,
         )
 
         bt_df = bt["backtest_df"]
@@ -1074,6 +1104,7 @@ def evaluate_market_backtests(
         )
 
         p_type = describe_pair_type(y_sym, x_sym, lang=lang)
+        coint_q_raw = float(pair["coint_qvalue"])
         rows.append({
             "Pair": pair_key,
             "ShortName": pair_short,
@@ -1081,7 +1112,7 @@ def evaluate_market_backtests(
             "Signal": sig_status,
             "Reason": sig_reason,
             "Coint_p": round(pair["coint_pvalue"], 4),
-            "Coint_q(FDR)": round(pair["coint_qvalue"], 4),
+            "Coint_q(FDR)": np.nan if np.isnan(coint_q_raw) else round(coint_q_raw, 4),
             "HalfLife": round(pair["half_life"], 1),
             "Hurst": round(pair["hurst"], 3),
             "Trades": bt["filtered"]["n_trades"],
@@ -1129,10 +1160,7 @@ def evaluate_market_backtests(
         ret_key = pair_short if pair_short not in pair_returns_map else pair_key
         pair_returns_map[ret_key] = bt_df["ret_filtered"]
 
-    table_df = pd.DataFrame(rows)
-    if not table_df.empty:
-        table_df = table_df.sort_values(by="FiltSharpe", ascending=False).reset_index(drop=True)
-
+    table_df = sort_backtest_table_by_formation(pd.DataFrame(rows))
     return table_df, details_map, pair_returns_map
 
 
@@ -1308,6 +1336,7 @@ with st.sidebar:
         z_stop = st.slider(t["z_stop"], min_value=3.0, max_value=5.0, value=3.8, step=0.1, key="sb_z_stop")
         max_hv_prob = st.slider(t["max_hv"], min_value=0.2, max_value=0.8, value=0.45, step=0.05, key="sb_max_hv")
         cvar_limit = st.slider(t["cvar_limit"], min_value=0.01, max_value=0.06, value=0.025, step=0.005, key="sb_cvar")
+        execution_lag = st.selectbox(t["exec_lag"], options=[0, 1], index=0, key="sb_exec_lag")
 
     with st.expander(t["sidebar_ml"], expanded=False):
         use_ml_gate = st.checkbox(t["use_ml"], value=True, key="sb_use_ml")
@@ -1329,7 +1358,14 @@ if custom_mode:
         st.error(t["custom_err_same"])
         st.stop()
     with st.spinner(t["spin_scan"]):
-        model_bundles, oos_start, uses_ohlc_proxy, _, missing_fx_currs = cached_custom_pair_bundle(
+        (
+            model_bundles,
+            oos_start,
+            uses_ohlc_proxy,
+            _,
+            missing_fx_currs,
+            failed_event_syms,
+        ) = cached_custom_pair_bundle(
             custom_y,
             custom_x,
             custom_macro,
@@ -1341,13 +1377,15 @@ if custom_mode:
         )
     if missing_fx_currs:
         st.warning(f"{t['missing_fx_warn']} {', '.join(missing_fx_currs)}")
+    if failed_event_syms:
+        st.warning(f"{t['failed_events_warn']} {', '.join(failed_event_syms)}")
     if not model_bundles:
         st.warning(t["custom_err_data"])
         st.stop()
     pairs = [model_bundles[0]["pair"]]
 else:
     with st.spinner(t["spin_scan"]):
-        pairs, oos_start, missing_fx_currs = cached_screened_pairs(
+        pairs, oos_start, missing_fx_currs, failed_event_syms = cached_screened_pairs(
             selected_market,
             selected_profile,
             str(start_date),
@@ -1356,6 +1394,8 @@ else:
         )
     if missing_fx_currs:
         st.warning(f"{t['missing_fx_warn']} {', '.join(missing_fx_currs)}")
+    if failed_event_syms:
+        st.warning(f"{t['failed_events_warn']} {', '.join(failed_event_syms)}")
 
     if not pairs:
         st.warning(t["no_pairs"])
@@ -1405,6 +1445,7 @@ table_df, details_map, pair_returns_map = evaluate_market_backtests(
     float(cvar_limit),
     float(fee_bps),
     lang=lang,
+    execution_lag=int(execution_lag),
 )
 
 pair_options = table_df["Pair"].tolist()
@@ -1437,7 +1478,7 @@ with col_watch:
             <span class="apple-wl-title">{html.escape(t['watchlist'])}</span>
             <span class="apple-wl-count">{len(table_df)} / {len(pairs)}</span>
         </div>
-        <div class="apple-wl-sub">{html.escape(t['markets'].get(selected_market, selected_market))}</div>
+        <div class="apple-wl-sub">{html.escape(t['markets'].get(selected_market, selected_market))} · {html.escape(t['wl_rank_note'])}</div>
         """,
         unsafe_allow_html=True,
     )
@@ -1557,12 +1598,13 @@ with col_detail:
 
         ml_shk_txt = "Warm-up" if np.isnan(active_det["latest_ml_shock"]) else f"{active_det['latest_ml_shock'] * 100:.1f}%"
         ml_q_txt = "Warm-up" if np.isnan(active_det["latest_ml_qual"]) else f"{active_det['latest_ml_qual'] * 100:.1f}%"
+        coint_q_txt = "—" if np.isnan(active_det["coint_q"]) else f"{_nz(active_det['coint_q']):.4f}"
         stat_items = [
             (t["stat_z"], f"{_nz(active_det['latest_z']):+.2f}"),
             (t["stat_beta"], f"{_nz(active_det['latest_beta']):.4f}"),
             (t["stat_sharpe"], f"{_nz(active_det['sharpe']):.2f}"),
             (t["stat_cp"], f"{_nz(active_det['coint_p']):.4f}"),
-            (t["stat_cq"], f"{_nz(active_det['coint_q']):.4f}"),
+            (t["stat_cq"], coint_q_txt),
             (t["stat_calmar"], f"{_nz(active_det['calmar']):.2f}"),
             (t["stat_hl"], f"{active_det['half_life']:.1f}"),
             (t["stat_hurst"], f"{active_det['hurst']:.3f}"),
@@ -1581,6 +1623,7 @@ with col_detail:
         )
         st.markdown(f'<div class="apple-stat-grid">{rows_html}</div>', unsafe_allow_html=True)
         st.caption(f"{t['stat_reason']}: {active_det['reason']}")
+        st.caption(t["cost_note"])
 
         st.divider()
         st.subheader(t["diag_sub"])
@@ -1618,6 +1661,7 @@ with col_detail:
             cvar_limit=float(cvar_limit),
             fee_bps=float(fee_bps),
             lang=lang,
+            execution_lag=int(execution_lag),
         )
         st.dataframe(
             ab_df.style.map(
@@ -1645,6 +1689,48 @@ with col_detail:
         )
         ab_fig = make_ablation_fig(ab_curves, pair_label=active_pair, lang=lang, theme=theme_choice)
         st.plotly_chart(ab_fig, use_container_width=True)
+
+        if is_async_market_pair(active_det["leg_y"], active_det["leg_x"]):
+            st.divider()
+            st.subheader(t["async_sub"])
+            st.caption(t["async_cap"])
+            async_df = run_async_close_robustness_check(
+                active_det["pair_prices"],
+                active_det["leg_y"],
+                active_det["leg_x"],
+                active_det["kf_df"],
+                active_det["regime_df"],
+                active_det["shock_df"],
+                ml_df=active_det["ml_df"],
+                eval_start=oos_start,
+                z_entry=float(z_entry),
+                z_exit=float(z_exit),
+                z_stop=float(z_stop),
+                max_high_vol_prob=float(max_hv_prob),
+                max_ml_shock_prob=float(max_ml_shock),
+                min_ml_quality_prob=float(min_ml_qual),
+                use_ml_gate=bool(use_ml_gate),
+                cvar_limit=float(cvar_limit),
+                fee_bps=float(fee_bps),
+                lang=lang,
+            )
+            st.dataframe(
+                async_df.style.map(
+                    lambda v: _signed_style(v, palette["green"], palette["red"]),
+                    subset=["OOS_Ret_%", "Sharpe", "Calmar"],
+                ),
+                use_container_width=True,
+                hide_index=True,
+                height=38 + 35 * len(async_df),
+                column_config={
+                    "Mode": st.column_config.TextColumn(cols_t["Mode"]),
+                    "OOS_Ret_%": st.column_config.NumberColumn(cols_t["OOS_Ret_%"], format="%.2f%%"),
+                    "Sharpe": st.column_config.NumberColumn("Sharpe", format="%.2f"),
+                    "Calmar": st.column_config.NumberColumn("Calmar", format="%.2f"),
+                    "MaxDD_%": st.column_config.NumberColumn(cols_t["FiltMaxDD_%"], format="%.2f%%"),
+                    "Trades": st.column_config.NumberColumn(cols_t["Trades"], format="%d"),
+                },
+            )
 
         st.divider()
         st.subheader(t["stress_sub"])
